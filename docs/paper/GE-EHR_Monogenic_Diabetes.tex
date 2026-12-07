@@ -1,0 +1,945 @@
+% GE-EHR for Monogenic Diabetes -- full paper (design + implementation + measured results).
+% Source of truth for the text: docs/PAPER_UPDATES.md (sections 1-6).
+% Build:  latexmk -pdf GE-EHR_Monogenic_Diabetes.tex
+%
+% Items marked "TODO [check]" in comments must be verified by a co-author before submission.
+
+\documentclass[conference]{IEEEtran}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{geblue}{HTML}{2F5D8A}
+\definecolor{gegrey}{HTML}{9AA5B1}
+\definecolor{gered}{HTML}{C0392B}
+\definecolor{gegreen}{HTML}{2E8B57}
+
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\begin{document}
+
+\title{GE-EHR for Monogenic Diabetes:\\Reclassification-Aware Genomic Decision Support\\in the Electronic Health Record}
+
+\author{
+\IEEEauthorblockN{Ranjan Kumar Thakur}
+\IEEEauthorblockA{Computer Science\\Troy University\\Troy, Alabama, USA\\rthakur239527@troy.edu}
+\and
+\IEEEauthorblockN{Barsha Singh Thakuri}
+\IEEEauthorblockA{Computer Science\\Troy University\\Troy, Alabama, USA\\bthakuri@troy.edu}
+\and
+\IEEEauthorblockN{Bishal Awasthi}
+\IEEEauthorblockA{Computer Science\\Troy University\\Troy, Alabama, USA\\bawasthi@troy.edu}
+}
+
+\maketitle
+
+% ---------------------------------------------------------------------------
+\begin{abstract}
+Monogenic diabetes accounts for roughly 1--2\% of diabetes, yet about 80\% of cases
+are misdiagnosed as type~1 or type~2 diabetes, even though the causal gene directly
+determines treatment: GCK-related diabetes usually needs no medication, HNF1A- and
+HNF4A-related diabetes responds to low-dose sulfonylureas, and KCNJ11/ABCC8 neonatal
+diabetes responds to high-dose sulfonylureas. Many variants found in these genes are first
+reported as variants of uncertain significance (VUS), and their interpretation changes as
+evidence accumulates: re-curation with gene-specific expert-panel guidelines recently
+upgraded half of the GCK VUS in one clinical cohort to likely pathogenic. When an EHR
+evaluates a patient's variants only once, such reclassifications never reach the treating
+clinician, and a patient may remain on insulin when tablets would suffice. This paper
+presents GE-EHR for monogenic diabetes, a Genomic-Enhanced EHR that stores VCF-derived
+variants in seven monogenic diabetes genes, classifies them against a versioned ClinVar
+knowledge base, applies six treatment-focused rules that consider the patient's current
+diabetes medications, and re-evaluates stored patients whenever ClinVar or the rules
+change. Upgrades into an actionable class trigger new alerts, downgrades supersede
+existing alerts for clinician review, and changes within a class update provenance
+silently. For relatives without diabetes identified through cascade testing, GE-EHR
+assigns a versioned genetic risk level (high, mild, uncertain or normal) instead of
+treatment advice, and re-evaluates it with the same change-driven mechanism. We
+implemented GE-EHR and evaluated it on real ClinVar releases (2023-01-07, 2023-12-30,
+2026-10-19), a controlled release with 23 injected reclassifications, and a rule revision,
+using a 33-patient scenario cohort and a 10,000-patient scale cohort. Change-driven
+re-evaluation produced exactly the alerts of a fresh evaluation, with 100\% re-alert
+sensitivity and no stale alerts, while re-evaluating 7$\times$ fewer patients than full
+recomputation for a real release pair (3.0$\times$ faster) and 365$\times$ fewer for a
+rule revision (19$\times$ faster). An alert-once baseline missed every re-alert and left
+stale advice in place.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Monogenic diabetes, MODY, neonatal diabetes, variant reclassification, clinical decision
+support, electronic health records, ClinVar, cascade testing, HL7 FHIR
+\end{IEEEkeywords}
+
+% ---------------------------------------------------------------------------
+\section{Introduction}
+
+Diabetes is usually classified as type~1 or type~2, but a minority of patients have
+monogenic diabetes, caused by a variant in a single gene. Monogenic diabetes makes up
+about 1--2\% of diabetes cases, and approximately 80\% of cases are misdiagnosed as type~1
+or type~2 diabetes~\cite{kang2021}. The diagnosis matters because treatment depends on the
+gene: no treatment in GCK diabetes, low-dose sulfonylurea in HNF1A/HNF4A diabetes, and
+high-dose sulfonylurea in neonatal diabetes caused by activating KCNJ11 or ABCC8
+variants~\cite{kang2021}. In a 2017--2024 cohort, 75\% (18 of 24) of eligible patients
+underwent actionable treatment changes after their monogenic diagnosis was
+confirmed~\cite{stankute2026}, and the ADA/EASD second international consensus report
+identifies monogenic diabetes as the area where precision medicine is already aiding
+diagnosis and treatment~\cite{tobias2023}. A genetic diagnosis also matters for families:
+because MODY is inherited in an autosomal dominant pattern, each first-degree relative has
+a 50\% chance of carrying the same variant.
+
+Electronic health records (EHRs) can turn these findings into decision support, but
+genomic decision support usually evaluates a patient's variants once. Variant
+interpretations change. When one group re-curated GCK VUS using the ClinGen gene-specific
+guidelines, four of eight were upgraded to likely pathogenic~\cite{desousa2025}. The
+ClinGen Monogenic Diabetes Expert Panel continues to publish gene-specific specifications
+and expert classifications to ClinVar~\cite{clingen-vcep}. Across genetic testing more
+broadly, a 2025 review found that at least 1.6\% of variant classifications used in EHR
+care were outdated relative to ClinVar, including reclassifications that never reached the
+patient~\cite{gupta2025}.
+
+The clinical consequence in diabetes is concrete. A young patient labelled as having
+type~1 diabetes may carry an HNF1A VUS and be treated with insulin. If that variant is
+later upgraded to likely pathogenic, the patient may be able to switch to low-dose
+sulfonylurea tablets---but only if someone notices. The same upgrade changes the outlook
+of every relative who carries the variant. Existing reclassification tools address parts
+of this problem (Section~\ref{sec:existing}), but none re-evaluates stored genotypes
+inside the EHR against the patient's current diabetes medications.
+
+This paper's contributions are:
+\begin{enumerate}
+\item A versioned knowledge model for seven monogenic diabetes genes, in which every
+  ClinVar release and rule revision is stored and every alert records the knowledge
+  version behind it.
+\item A change-driven re-evaluation algorithm that re-checks only stored variants whose
+  classification changed, independent of the testing laboratory, for patients and their
+  relatives alike.
+\item Six medication-aware treatment rules that compare the genetic diagnosis with the
+  patient's current diabetes therapy, plus a family cascade-testing prompt.
+\item An implementation and evaluation comparing an alert-once baseline, full
+  recomputation and change-driven re-evaluation on real ClinVar release pairs and
+  synthetic patients.
+\item A versioned genetic risk model for relatives without diabetes, linked to the
+  cascade-testing rule D5: six gene- and class-based risk assignments, a population
+  allele-frequency filter, and re-evaluation whenever ClinVar or the risk levels change.
+\end{enumerate}
+
+% ---------------------------------------------------------------------------
+\section{Related Work}
+
+\subsection{Monogenic Diabetes and Its Treatment}
+GCK-hyperglycaemia is the most prevalent form of monogenic diabetes~\cite{desousa2025}.
+Monogenic diabetes should be suspected for particular combinations of clinical and
+laboratory features, and accurate diagnosis changes treatment~\cite{kang2021}: GCK
+diabetes causes mild, non-progressive fasting hyperglycaemia that usually requires no
+treatment, HNF1A/HNF4A diabetes is sulfonylurea-sensitive, and KCNJ11/ABCC8 neonatal
+diabetes responds to high-dose sulfonylurea~\cite{kang2021}. A 2024 systematic review for
+the ADA/EASD Precision Medicine in Diabetes Initiative found randomized evidence that
+sulfonylureas are more effective in HNF1A-diabetes than in type~2 diabetes, but limited
+evidence for HNF4A-diabetes and, overall, limited evidence with moderate or serious risk
+of bias to guide monogenic diabetes treatment~\cite{naylor2024}.
+
+\subsection{Variant Interpretation in Diabetes Genes}
+The ACMG/AMP guidelines define five classification tiers~\cite{richards2015}, and ClinVar
+aggregates submitted interpretations and retains previous versions of a submission when it
+is updated~\cite{landrum2025}. The ClinGen Monogenic Diabetes Variant Curation Expert Panel
+has published gene-specific specifications of these guidelines for GCK, HNF1A and
+HNF4A~\cite{clingen-vcep}. Applying them changes results: VUS re-curation using the GCK
+specification produced likely pathogenic classifications for half of the VUS
+reviewed~\cite{desousa2025}.
+
+\subsection{Genomic Results in the EHR}
+% TODO [check] (F7): expand with what [6] measured, or merge into 2.4.
+Reclassifications usually reach clinicians only when a laboratory issues an amended
+report. The 2025 study of VUS reporting found this channel unreliable: classifications
+used in care lagged behind ClinVar, and some reclassifications never reached the
+patient~\cite{gupta2025}.
+
+\subsection{Existing Reclassification Systems}\label{sec:existing}
+GeneInsight Clinic, developed by Partners HealthCare (now Mass General Brigham) and
+deployed from 2010, sends clinicians automated alerts when its laboratory changes the
+classification of a variant found in their patients, using high, medium and low alert
+levels~\cite{aronson2012}. Genome Alert! automatically reports clinically significant
+classification changes between ClinVar releases for laboratory reinterpretation;
+re-examining 4,929 sequencing files highlighted 45 changes and led to four additional
+diagnoses~\cite{yauy2022}. Most recently, automated reanalysis of genomic data at scale for
+rare-disease diagnosis has been shown to identify new findings, including variant
+downgrades, over time~\cite{talos2026}. Laboratory systems cover only their own tests, and
+reanalysis tools work outside the prescribing context. Neither connects a reclassification
+in a diabetes gene to the patient's current diabetes treatment (Table~\ref{tab:compare}).
+
+\begin{table*}[t]
+\centering
+\caption{Comparison with existing genomic decision-support and reclassification systems.}
+\label{tab:compare}
+\begin{tabularx}{\textwidth}{L{3.2cm} Y L{3.6cm} L{3.0cm} L{3.0cm}}
+\toprule
+System & Knowledge source for updates & Where it acts & Considers current diabetes therapy & Re-applies revised treatment rules\\
+\midrule
+GeneInsight Clinic~\cite{aronson2012} & Single laboratory reclassifications & Clinician portal linked to EHR & Not reported & Not reported\\
+Genome Alert!~\cite{yauy2022} & ClinVar release changes & Laboratory reanalysis & No (reinterpretation tool) & Not reported\\
+Automated reanalysis (Talos)~\cite{talos2026} & Periodic reanalysis of genomic data & Rare-disease diagnostics & No (diagnostic tool) & Not reported\\
+GE-EHR (this work) & ClinVar releases (any laboratory), including expert-panel classifications & EHR decision support, for patients and relatives & Yes & Yes\\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\subsection{Genomic Interoperability}
+The HL7 Genomics Reporting Implementation Guide, version 2.0.0, defines FHIR profiles for
+reporting genomic variants~\cite{hl7-genomics}.
+
+% ---------------------------------------------------------------------------
+\section{System Design}
+
+GE-EHR is a three-layer web application with five modules; the fifth, the re-evaluation
+engine, is the main contribution (Table~\ref{tab:req}).
+
+\begin{table}[t]
+\centering
+\caption{Functional requirements by module.}
+\label{tab:req}
+\begin{tabularx}{\columnwidth}{L{2.0cm} Y}
+\toprule
+Module & Requirements\\
+\midrule
+F1. Patient and genomic records & Patients, diabetes status, diagnosis and age at diagnosis, current diabetes medications, relatives; VCF upload; one patient view\\
+F2. Variant alerts & Match variants in 7 diabetes genes to the current ClinVar release; ACMG/AMP labels; prefer expert-panel classifications\\
+F3. Decision support & Six versioned, medication-aware rules for patients; versioned genetic risk levels for relatives without diabetes; recommendation and source; advisory only\\
+F4. FHIR export & Patient and variant Observations as FHIR, with amended status after reclassification\\
+F5. Re-evaluation engine & Import new ClinVar releases, rule versions and risk-level versions; detect changed classifications among stored variants; re-alert, supersede or update provenance; log every run\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Non-functional requirements are role-based access for clinicians, laboratory technicians
+and administrators, hashed passwords, synthetic data only, and full provenance for every
+alert.
+
+\subsection{Architecture}
+F1--F3 run when a VCF is uploaded or a medication changes; F5 runs when a new ClinVar
+release, rule version or risk-level version is imported and re-runs F2/F3 for affected
+people only (Fig.~\ref{fig:arch}).
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize,
+  mod/.style={draw=geblue, fill=geblue!8, rounded corners=2pt, minimum width=2.55cm, minimum height=0.95cm, align=center},
+  store/.style={draw=gegrey, fill=gegrey!12, rounded corners=2pt, minimum width=2.55cm, minimum height=0.8cm, align=center},
+  layer/.style={draw=gegrey, dashed, rounded corners=4pt, inner sep=6pt},
+  arr/.style={-{Stealth[length=2mm]}, thick, gegrey!80!black}]
+  \node[mod, minimum width=9.6cm] (ui) at (-1.4,2.1) {Clinician / Lab technician / Administrator (web interface, role-based access)};
+  \node[mod] (f1) at (-5.6,0.4) {F1 Records\\\& VCF parsing};
+  \node[mod] (f2) at (-2.8,0.4) {F2 Variant\\classification};
+  \node[mod] (f3) at (0,0.4)   {F3 Treatment rules\\\& risk levels};
+  \node[mod] (f4) at (2.8,0.4) {F4 FHIR\\export};
+  \node[mod, fill=gered!10, draw=gered] (f5) at (5.6,0.4) {\textbf{F5 Re-evaluation}\\\textbf{engine}};
+  \node[layer, fit=(f1)(f5), label={[font=\scriptsize, text=gegrey!70!black, anchor=south west]north west:Flask backend}] {};
+  \node[store] (s1) at (-5.6,-1.6) {Patients, relatives,\\therapy \& variants};
+  \node[store] (s2) at (-2.8,-1.6) {Versioned\\ClinVar subset};
+  \node[store] (s3) at (0,-1.6)    {Versioned rules\\\& risk levels};
+  \node[store] (s4) at (2.8,-1.6)  {FHIR R4B JSON};
+  \node[store] (s5) at (5.6,-1.6)  {Alerts with\\provenance};
+  \node[draw=gered, rounded corners=2pt, align=center, minimum width=2.55cm] (kc) at (5.6,2.1) {New ClinVar release /\\rule or risk revision};
+  \draw[arr] (ui) -- (f1); \draw[arr] (ui) -- (f3);
+  \draw[arr] (f1) -- (f2); \draw[arr] (f2) -- (f3); \draw[arr] (f3) -- (f4);
+  \foreach \a/\b in {f1/s1,f2/s2,f3/s3,f4/s4,f5/s5} \draw[arr] (\a) -- (\b);
+  \draw[arr, gered] (kc) -- (f5);
+  \draw[arr, gered, dashed] (f5.south) -- ++(0,-0.3) -| node[pos=0.25, fill=white, inner sep=1pt, font=\scriptsize, text=gered]{re-runs F2/F3 for affected people only} (f2.south);
+\end{tikzpicture}
+\caption{GE-EHR architecture for monogenic diabetes. F5 is triggered by knowledge changes
+and re-runs F2/F3 (dashed arrow) for affected patients and relatives only.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Versioned Data Model}
+Each ClinVar import is a KB\_RELEASE; each KNOWN\_VARIANT belongs to one release and
+records its review status and population allele frequency. Rules carry a version and
+evidence source, and risk levels for people without diabetes are stored as versioned
+RISK\_LEVEL\_SETs. Each ALERT stores the release and the rule or risk-level version that
+produced it and a status of active, superseded or reviewed; alerts are never deleted. The
+medication table records diabetes therapy (insulin, metformin, sulfonylurea, other), and
+the diagnosis table records diabetes type and age at diagnosis, which rule D4 needs. A
+person record states whether the person has diabetes and, for a relative, links to the
+index patient with the family relation.
+
+% ---------------------------------------------------------------------------
+\section{Methods}
+
+\subsection{Data Preparation}
+\textbf{Knowledge sources.} Three ClinVar GRCh38 VCF releases (2023-01-07, 2023-12-30,
+2026-10-19) were restricted to the seven study genes and cleaned with documented rules,
+each implemented as code with a unit test and reported with row counts. ClinVar
+classifications were normalized to ACMG/AMP tiers. Compound values such as
+``Pathogenic/Likely\_risk\_allele'' keep their pathogenic tier, and the 2024 renaming of
+``Conflicting interpretations'' to ``Conflicting classifications'' is treated as no
+change. Records without a germline classification (18) or a usable alternate allele (11
+per release) were dropped. Records naming several genes were assigned to a panel gene by
+NCBI Gene GRCh38 coordinates~\cite{ncbigene}. ClinGen Monogenic Diabetes VCEP
+classifications (1,167; GCK, HNF1A, HNF4A) were linked to ClinVar by Variation ID (772)
+or, when the ID was missing, by their GRCh38 genomic HGVS (381)~\cite{clingen-erepo}. The
+population allele frequency of each variant is the maximum of the ESP, ExAC and 1000
+Genomes frequencies reported by ClinVar.
+
+\textbf{Expert-panel precedence is time-aware.} An expert classification overrides ClinVar
+only for releases dated on or after its approval date, so a 2026 expert opinion never
+alters the 2023 release. Only 103 of 1,167 expert classifications had been approved by
+2023-01-07.
+
+\textbf{Clinical data.} The Synthea~\cite{walonoski2018} diabetes export (87 patients) was
+converted from its spreadsheet format automatically. Monthly refills (5,149 rows) were
+merged into 79 therapy periods, and therapy was ended at death. The export's own
+``current therapy'' was wrong for 15 deceased patients. Age at diagnosis was recomputed in
+months, as rule D4 requires. Deceased patients (23) are kept for family structure but
+receive no new alerts.
+
+\subsection{VCF Parsing}
+VCF 4.2 files are parsed with cyvcf2. Each record becomes a variant key (chromosome,
+position, reference allele, alternate allele) on GRCh38 with zygosity; malformed files are
+rejected.
+
+\subsection{Gene Panel, Matching and Classification}
+The knowledge base holds ClinVar~\cite{landrum2025} records for seven monogenic diabetes
+genes: GCK, HNF1A, HNF4A, HNF1B, KCNJ11, ABCC8 and INS, with reference transcripts such as
+NM\_000162.5 (GCK), NM\_000545.8 (HNF1A) and NM\_175914.5 (HNF4A). Variants are matched by
+exact key and take their ACMG/AMP category~\cite{richards2015}; where a ClinGen
+expert-panel classification exists~\cite{clingen-vcep}, it takes precedence. Pathogenic
+and likely pathogenic form the actionable band; VUS, likely benign, benign and
+not-in-knowledge-base form the non-actionable band. Unmatched variants are recorded as
+``not classified'', not as VUS.
+
+ClinVar does not record whether a KCNJ11/ABCC8 variant is activating. A variant was
+treated as activating when it is P/LP and ClinVar links it to neonatal diabetes but not to
+hyperinsulinism (54 variants). Variants linked to both were excluded. A P/LP variant in
+these genes that is not on the list produces an explanatory info note instead of the D4
+alert.
+
+\subsection{Medication-Aware Rules}
+Each rule has the form IF actionable variant in gene $G$ (AND therapy condition $T$) THEN
+alert with severity $S$, recommendation $R$ and source $E$ (Table~\ref{tab:rules},
+Algorithm~\ref{alg:rules}). Recommendations are advisory and phrased for specialist
+review; GE-EHR never changes therapy itself.
+
+\begin{table*}[t]
+\centering
+\caption{Monogenic diabetes decision-support rules (current versions).}
+\label{tab:rules}
+\begin{tabularx}{\textwidth}{l L{3.6cm} L{3.0cm} l Y l}
+\toprule
+Rule & Genetic condition & Therapy condition & Severity & Recommendation & Source\\
+\midrule
+D1 & GCK pathogenic / likely pathogenic & Any glucose-lowering drug & Medium & Medication usually not required outside pregnancy; review whether it can be stopped & \cite{kang2021,desousa2025}\\
+D2 & HNF1A pathogenic / likely pathogenic & Insulin or metformin, no sulfonylurea & High & Consider low-dose sulfonylurea as first-line treatment & \cite{kang2021,naylor2024}\\
+D3 & HNF4A pathogenic / likely pathogenic & Insulin or metformin, no sulfonylurea & Medium & Consider low-dose sulfonylurea (supporting evidence is more limited than for HNF1A) & \cite{kang2021,naylor2024}\\
+D4 & KCNJ11 or ABCC8 activating pathogenic / likely pathogenic, diabetes diagnosed in infancy & Insulin & High & Refer to specialist to consider transfer to high-dose sulfonylurea & \cite{kang2021}\\
+D5 & Any of the 7 genes pathogenic / likely pathogenic & --- & Low & Offer genetic counselling and cascade testing of first-degree relatives (50\% inheritance) & AD inheritance\\
+D6 & GCK, HNF1A or HNF4A VUS & --- & Info & No treatment change; flag as monitored for reclassification & \cite{clingen-vcep,richards2015}\\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\begin{algorithm}[t]
+\caption{Rule evaluation for one patient}\label{alg:rules}
+\begin{algorithmic}[1]
+\Require patient $p$, current release $K$, rule set $R$
+\State $V \gets$ classified variants of $p$ under $K$
+\State $T \gets$ current diabetes therapy and diagnosis data of $p$
+\For{each rule $r \in R$}
+  \If{$r.\mathit{genetic} \in V$}
+    \If{$r.\mathit{therapy} = \emptyset$ \textbf{or} $r.\mathit{therapy}$ holds for $T$}
+      \State create alert$(p, r, K)$ with provenance
+    \Else
+      \State add info note to genomic profile of $p$
+    \EndIf
+  \EndIf
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Reclassification-Aware Re-evaluation}
+When a new ClinVar release is imported, F5 compares it with the current release only for
+variant keys stored for some person. Each changed variant is assigned a category
+(Table~\ref{tab:changes}) and Algorithm~\ref{alg:reeval} applies the action to every
+carrier. Because monogenic diabetes is inherited, a single upgraded variant often affects
+several related patients, all of whom are re-evaluated.
+
+\begin{table}[t]
+\centering
+\caption{Change categories and system actions.}
+\label{tab:changes}
+\begin{tabularx}{\columnwidth}{L{1.6cm} L{1.5cm} Y}
+\toprule
+Change & Example & Action\\
+\midrule
+Upgrade into actionable band & HNF1A VUS $\to$ LP & Run rules; new alert marked reclassified, high priority\\
+Downgrade out of actionable band & GCK LP $\to$ VUS & Supersede alert; review notice; FHIR status amended; never reverse therapy automatically\\
+Within actionable band & HNF4A LP $\to$ P & Update provenance; no notification\\
+Within non-actionable band & VUS $\to$ LB & Update provenance; no notification\\
+Rule revision & New guidance & Re-run revised rule for carriers of its genes; notify only if outcome changes (Algorithm~\ref{alg:rulerev})\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{algorithm}[t]
+\caption{Change-driven re-evaluation}\label{alg:reeval}
+\begin{algorithmic}[1]
+\Require releases $K_{old}$, $K_{new}$; stored variant keys $V_{obs}$
+\State $\Delta \gets \{v \in V_{obs} : \mathit{class}_{K_{old}}(v) \neq \mathit{class}_{K_{new}}(v)$ and some rule can match $v$ before or after$\}$
+\For{each $v \in \Delta$}
+  \State $c \gets$ category$(\mathit{class}_{K_{old}}(v), \mathit{class}_{K_{new}}(v))$
+  \For{each patient $p$ carrying $v$}
+    \If{$c$ = upgrade}
+      \State run Algorithm~\ref{alg:rules} for $p$ under $K_{new}$; tag reclassified
+    \ElsIf{$c$ = downgrade}
+      \State mark alerts of $p$ from $v$ superseded; issue review notice
+    \Else
+      \State update provenance of $p$'s alerts to $K_{new}$
+    \EndIf
+  \EndFor
+\EndFor
+\State set $K_{new}$ as current; log run
+\end{algorithmic}
+\end{algorithm}
+
+\begin{algorithm}[t]
+\caption{Rule revision}\label{alg:rulerev}
+\begin{algorithmic}[1]
+\Require current rule version $r_{old}$, approved version $r_{new}$, release $K$
+\State set $r_{new}$ as current
+\State $G \gets$ genes of $r_{old} \cup$ genes of $r_{new}$
+\State $P \gets$ patients carrying a variant in $G$ whose class under $K$ either version can match
+\For{each $p \in P$}
+  \State run Algorithm~\ref{alg:rules} for $p$ under $K$
+  \State notify new alerts; supersede vanished treatment alerts with a review notice
+\EndFor
+\State log run
+\end{algorithmic}
+\end{algorithm}
+
+\textbf{Relevance filter.} A classification change that no current rule can match before
+or after the change (for example Benign $\to$ Benign/Likely benign) cannot alter any
+outcome, so it triggers no re-evaluation. Without this filter, common benign background
+variants, which change label between releases, would make every patient a ``carrier of a
+changed variant''.
+
+\textbf{Notifications.} One review notice is issued per downgraded variant. It points at
+the most severe superseded alert and names every affected rule. Alerts are never deleted.
+Each confirmation under a new release or rule version appends a provenance record, and the
+release that created an alert is kept. Work scales with the number of changed variants and
+their carriers, not with the size of ClinVar. Downgrades never silently delete an alert or
+reverse treatment: a patient may already have switched therapy, so a clinician must review
+the change.
+
+\subsection{Genetic Risk for Relatives Without Diabetes}\label{sec:risk}
+Rule D5 prompts cascade testing of first-degree relatives. A tested relative who does not
+have diabetes receives a genetic risk level instead of treatment rules. Each stored
+variant is classified against the current ClinVar release (expert panel first) and
+matched to a risk assignment (Table~\ref{tab:risk}). The person's level is the most
+serious finding, in the order high, mild, uncertain, normal. High and mild findings create
+alerts (severity high and low); uncertain findings create an information note. Levels are
+categories, not penetrance estimates, and every result advises genetic counselling.
+Gene-specific pregnancy notes are added for HNF4A and GCK.
+
+Risk levels are versioned like rules, and every risk alert records the risk-level version
+that produced it. Version~1 treats conflicting ClinVar interpretations as normal, because
+healthy genomes carry many common conflicting polymorphisms in these genes (one with a
+1000 Genomes frequency of 47\%). Version~2 counts conflicting interpretations as
+uncertain, as a VUS is, and instead ignores variants with a population allele frequency
+of 5\% or more, following the ACMG/AMP stand-alone benign criterion
+BA1~\cite{richards2015}. Because the allele frequency can change between releases even
+when the class does not, re-evaluation compares each relative's findings (class and
+frequency) directly, so only people whose findings change are re-checked.
+
+\begin{table*}[t]
+\centering
+\caption{Genetic risk assignments for people without diabetes (version 1). Version 2 adds
+conflicting classifications to G5 and a frequency filter: variants with allele frequency
+$\geq$5\% cannot make a person uncertain.}
+\label{tab:risk}
+\begin{tabularx}{\textwidth}{l L{2.6cm} L{3.0cm} l Y l}
+\toprule
+Code & Genes & Classification & Level & Advice (summary) & Source\\
+\midrule
+G1 & HNF1A, HNF4A & P / LP & High & Regular glucose checks and genetic counselling; low-dose sulfonylurea often effective if diabetes develops & \cite{kang2021,naylor2024,ispad2018}\\
+G2 & HNF1B & P / LP & High & Glucose checks, kidney assessment, genetic counselling & \cite{kang2021,ispad2018}\\
+G3 & KCNJ11, ABCC8, INS & P / LP & High & Refer to a diabetes genetics specialist & \cite{kang2021,naylor2024,ispad2018}\\
+G4 & GCK & P / LP & Mild, stable & Usually no treatment; record so it is not misdiagnosed later & \cite{kang2021,steele2014}\\
+G5 & All 7 & VUS (v2: also conflicting) & Uncertain & Not used to predict diabetes; re-checked when ClinVar changes & \cite{clingen-vcep,richards2015}\\
+G6 & All 7 & LB / B, not classified (v1: also conflicting) & Normal & No increased genetic risk found & \cite{richards2015}\\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\subsection{FHIR Export and Implementation}
+\texttt{GET /patients/\{id\}/fhir} returns a FHIR Bundle using a simplified subset of the
+HL7 Genomics Reporting variant profile~\cite{hl7-genomics}; reclassified Observations are
+exported with status \emph{amended}. The export uses FHIR R4B (4.3), the current
+R4-compatible release.
+
+GE-EHR is implemented in Python~3.12+ with Flask, SQLAlchemy~2 over SQLite (with Alembic
+migrations), cyvcf2 and fhir.resources. Knowledge import, re-evaluation and benchmarking
+are command-line jobs. The web interface enforces role-based access: laboratory
+technicians can upload VCFs but never see recommendations or risk levels. Passwords are
+hashed, forms are CSRF-protected, and every import, upload, review and export is
+audit-logged. The test suite has 224 tests (95\% statement coverage). A
+Docker image reproduces the full pipeline from the raw downloads.
+
+% ---------------------------------------------------------------------------
+\section{Evaluation}
+
+\subsection{Data}
+\textbf{Scenario cohort.} Thirty Synthea diabetes patients plus three constructed patients
+(RS3--RS5) received one VCF each: real background genotypes of a 1000 Genomes Project
+high-coverage GRCh38 sample~\cite{byrskabishop2022} in the seven genes (391--670
+variants), plus one heterozygous ClinVar SNV chosen for the scenario. For the
+reclassification scenarios, the inserted variants are real changes between the 2023-01-07
+and 2026-10-19 releases (for example an HNF1A VUS that became likely pathogenic, shared by
+a family of four), so the expected outcome of every re-evaluation is known.
+
+\textbf{Scale cohort.} A 10,000-patient cohort was derived from these sources rather than
+generated anew. Each patient copies one of the 87 cleaned Synthea profiles (diagnosis,
+therapy periods, conditions, deceased status; 2,699 deceased) and one of the 30 real
+1000 Genomes backgrounds. 2\% (200) also carry one rare ClinVar SNV from the 2023 release
+(60\% VUS, 40\% P/LP), 26 of them in families of 2--4. This gives about 5.5 million stored
+variant records.
+
+\textbf{Relatives.} Twenty-four synthetic relatives without diabetes in 13 families, 18 of
+whom carry the family's ClinVar variant, built on the same real 1000 Genomes backgrounds.
+The expected risk level of every relative is precomputed for each ClinVar release and
+risk-level version.
+
+\textbf{Knowledge changes.} (i) The real release pair 2023-01-07 $\to$ 2026-10-19. In
+variants present in both, 184 moved into and 71 out of the actionable band. (ii) Two
+consecutive real changes (2023-01-07 $\to$ 2023-12-30 $\to$ 2026-10-19). (iii) A
+controlled release: the 2023 release with 23 injected changes to variants carried by the
+scenario cohort (10 upgrades, 5 downgrades, 3 within the actionable band, 5 within the
+non-actionable band). (iv) A rule revision: D4 version~1 (KCNJ11) $\to$ version~2 (adds
+ABCC8). (v) A risk-level revision: version~1 $\to$ version~2.
+
+\subsection{Strategies Compared}
+(1) Alert-once baseline: alerts generated at upload or prescribing and never
+re-evaluated; (2) full recomputation of every patient on each knowledge change;
+(3) change-driven re-evaluation (GE-EHR).
+
+\subsection{Test Scenarios}
+Table~\ref{tab:scen} lists the correctness scenarios: S1--S12 test single evaluations,
+RS1--RS9 test re-evaluation after a knowledge change.
+
+\begin{table}[t]
+\centering
+\caption{Test scenarios.}
+\label{tab:scen}
+\begin{tabularx}{\columnwidth}{l Y L{2.7cm}}
+\toprule
+ID & Scenario & Expected\\
+\midrule
+S1 & HNF1A pathogenic, on insulin & High alert, D2\\
+S2 & HNF1A pathogenic, already on sulfonylurea & Info note (D2) and low alert D5\\
+S3 & GCK pathogenic, on metformin & Medium alert, D1\\
+S4 & GCK pathogenic, no medication & Info note (D1) and low alert D5\\
+S5 & HNF4A likely pathogenic, on metformin & Medium alert, D3\\
+S6 & KCNJ11 pathogenic, diagnosed in infancy, on insulin & High alert, D4\\
+S7 & Any actionable variant & Low alert, D5\\
+S8 & HNF1A VUS & Info, D6\\
+S9 & Only benign variants & No alert\\
+S10 & Malformed VCF & Rejected\\
+S11 & FHIR export of S1 patient & Valid FHIR Bundle\\
+S12 & Lab technician opens recommendations & Access denied\\
+\midrule
+RS1 & HNF1A VUS (S8) upgraded to LP; patient on insulin & New high alert D2, reclassified\\
+RS2 & GCK LP downgraded to VUS & Alert superseded; review notice\\
+RS3 & HNF4A LP changed to P & Provenance updated; no notice\\
+RS4 & HNF1A VUS changed to LB & Provenance updated; no notice\\
+RS5 & D4 v1 (KCNJ11) replaced by v2 (adds ABCC8) & ABCC8 carriers on insulin newly alerted\\
+RS6 & Upgraded variant shared by a family of patients & Every carrier alerted\\
+RS7 & Changed variant carried by no patient & No work performed\\
+RS8 & Relative's HNF1A VUS upgraded to LP & Uncertain $\to$ high; high-priority reclassified alert\\
+RS9 & Risk levels v1 replaced by v2 & Only relatives whose findings change are re-checked\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Metrics}
+All metrics compare the state after a knowledge change with an \emph{oracle}: the same
+patients evaluated from scratch under the new knowledge. \textbf{Re-alert sensitivity} is
+the share of the oracle's treatment alerts on upgraded variants that the strategy also
+has. \textbf{Stale alerts} are open treatment alerts the oracle does not have;
+\textbf{missing alerts} are oracle alerts the strategy lacks. \textbf{Notification
+precision} is the share of notifications (new treatment alerts and review notices) that
+are correct. \textbf{Records examined} counts patient-variant records run through
+Algorithm~\ref{alg:rules}. \textbf{Point-in-time correctness} is the share of alerts that
+Algorithm~\ref{alg:rules} reproduces from the release and rule version stored with them.
+Times are wall clock, the median of repeats, on one machine (Apple M4, Python 3.14,
+SQLite 3.53).
+
+\subsection{Results}
+\textbf{Correctness.} All twelve S-scenarios and RS1--RS9 behaved as specified in
+Table~\ref{tab:scen}, with each patient's real Synthea therapy. In every scenario,
+change-driven re-evaluation ended in exactly the alerts of a fresh evaluation, as did full
+recomputation. Both achieved 100\% re-alert sensitivity, 100\% notification precision and
+no stale or missing alerts. The alert-once baseline missed every re-alert: 21 missing and
+4 stale alerts for the real release pair in the scenario cohort, and 38 missing and 10
+stale for the controlled release.
+
+\begin{table}[t]
+\centering
+\caption{Measured results on the 10,000-patient scale cohort.}
+\label{tab:results}
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\columnwidth}{Y r r r}
+\toprule
+Metric & Alert-once & Full & GE-EHR\\
+\midrule
+\multicolumn{4}{l}{\emph{Real release pair 2023-01-07 $\to$ 2026-10-19}}\\
+Re-alert sensitivity & 0\% & 100\% & 100\%\\
+Stale / missing alerts & 11 / 4 & 0 / 0 & 0 / 0\\
+Notification precision & n/a & 100\% & 100\%\\
+Patients re-evaluated & 0 & 7,301 & 1,031\\
+Records examined & 0 & 3,833,690 & 527,888\\
+Time per release & 9.4\,s$^{a}$ & 88.6\,s & 29.6\,s\\
+Point-in-time correctness & 100\% & 100\% & 100\%\\
+\midrule
+\multicolumn{4}{l}{\emph{Two consecutive releases}}\\
+Patients re-evaluated (sum) & 0 & 14,602 & 1,033\\
+Time (sum) & 18.4\,s$^{a}$ & 181.8\,s & 52.8\,s\\
+\midrule
+\multicolumn{4}{l}{\emph{Rule revision D4 v1 $\to$ v2}}\\
+Patients re-evaluated & 0 & 7,301 & 20\\
+Time & 0.007\,s & 71.9\,s & 3.8\,s\\
+\bottomrule
+\multicolumn{4}{l}{\footnotesize $^{a}$No re-evaluation; time is spent computing the change set for the run log.}
+\end{tabularx}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Scenario cohort (33 patients): patients re-evaluated and time.}
+\label{tab:scencohort}
+\begin{tabularx}{\columnwidth}{Y r r}
+\toprule
+Knowledge change & Full recompute & GE-EHR\\
+\midrule
+Real release pair & 33, 0.49\,s & 23, 0.39\,s\\
+Two consecutive releases & 66, 0.91\,s & 25, 0.49\,s\\
+Controlled release (23 changes) & 33, 0.49\,s & 21, 0.31\,s\\
+Rule revision & 33, 0.42\,s & 4, 0.07\,s\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\textbf{Efficiency.} In the scale cohort (Table~\ref{tab:results}), change-driven
+re-evaluation examined 14\% of the records full recomputation examined for the real
+release pair (3.0$\times$ faster), and 0.3\% for the rule revision (19$\times$ faster).
+The scenario cohort is enriched for carriers by design, so its gain is smaller
+(Table~\ref{tab:scencohort}; Figs.~\ref{fig:patients} and~\ref{fig:time}).
+
+\textbf{Alert burden.} A real release produced 1.1 notifications per 1,000 patients in the
+scale cohort, and 86\% of changed variants produced no notification at all.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  xbar, width=\columnwidth, height=4.6cm,
+  bar width=7pt, xmode=log, log basis x=10,
+  xmin=10, xmax=60000,
+  symbolic y coords={Rule revision,Two releases,Release pair},
+  ytick=data, y tick label style={font=\footnotesize},
+  x tick label style={font=\footnotesize},
+  xlabel={Patients re-evaluated (log scale)}, xlabel style={font=\footnotesize},
+  nodes near coords, nodes near coords style={font=\scriptsize},
+  point meta=explicit symbolic,
+  legend style={font=\scriptsize, at={(0.5,1.03)}, anchor=south, draw=none, legend columns=2},
+  enlarge y limits=0.3, axis x line*=bottom, axis y line*=left]
+\addplot[fill=gegrey, draw=gegrey] coordinates {(7301,Rule revision)[7,301] (14602,Two releases)[14,602] (7301,Release pair)[7,301]};
+\addplot[fill=geblue, draw=geblue] coordinates {(20,Rule revision)[20] (1033,Two releases)[1,033] (1031,Release pair)[1,031]};
+\legend{Full recompute, GE-EHR}
+\end{axis}
+\end{tikzpicture}
+\caption{Patients re-evaluated per knowledge change (10,000 patients).}
+\label{fig:patients}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  xbar, width=\columnwidth, height=4.6cm,
+  bar width=7pt, xmin=0, xmax=215,
+  symbolic y coords={Rule revision,Two releases,Release pair},
+  ytick=data, y tick label style={font=\footnotesize},
+  x tick label style={font=\footnotesize},
+  xlabel={Seconds}, xlabel style={font=\footnotesize},
+  nodes near coords, nodes near coords style={font=\scriptsize},
+  legend style={font=\scriptsize, at={(0.5,1.03)}, anchor=south, draw=none, legend columns=2},
+  enlarge y limits=0.3, axis x line*=bottom, axis y line*=left]
+\addplot[fill=gegrey, draw=gegrey] coordinates {(71.9,Rule revision) (181.8,Two releases) (88.6,Release pair)};
+\addplot[fill=geblue, draw=geblue] coordinates {(3.8,Rule revision) (52.8,Two releases) (29.6,Release pair)};
+\legend{Full recompute, GE-EHR}
+\end{axis}
+\end{tikzpicture}
+\caption{Time per knowledge change (10,000 patients).}
+\label{fig:time}
+\end{figure}
+
+\textbf{Relatives.} Every relative's level matched the expected level for all three
+releases and both risk-level versions (Table~\ref{tab:relatives}). Between 2023-01-07 and
+2026-10-19, the number of relatives at high risk rose from 7 to 12. For example, the
+daughter of a patient with an HNF1A VUS moved from uncertain to high when the variant
+became likely pathogenic, and the clinician received a high-priority reclassified alert
+without opening her record (RS8). Replacing risk levels v1 with v2 re-checked only the 8
+of 24 relatives whose findings changed; 2 of them changed level (normal $\to$ uncertain)
+(RS9).
+
+\begin{table}[t]
+\centering
+\caption{Risk levels of the 24 relatives, per ClinVar release and risk-level version.}
+\label{tab:relatives}
+\begin{tabular}{l c r r r r}
+\toprule
+Release & Version & High & Mild & Uncertain & Normal\\
+\midrule
+2023-01-07 & v1 & 7 & 2 & 5 & 10\\
+2023-12-30 & v1 & 7 & 4 & 6 & 7\\
+2026-10-19 & v1 & 12 & 2 & 4 & 6\\
+2026-10-19 & v2 & 12 & 2 & 6 & 4\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{ClinVar reclassification, 2023 $\to$ 2026.} Of 4,378 variants in the seven genes
+present in both 2023-01-07 and 2026-10-19, 184 (4.2\%) were upgraded into P/LP and 71
+(6.8\% of P/LP) were downgraded out of it. VUS resolution was concentrated in GCK
+(Fig.~\ref{fig:vus}).
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  xbar stacked, width=\columnwidth, height=5.6cm,
+  bar width=7pt, xmin=0, xmax=30,
+  symbolic y coords={INS,ABCC8,KCNJ11,HNF1B,HNF4A,HNF1A,GCK},
+  ytick=data, y tick label style={font=\footnotesize},
+  x tick label style={font=\footnotesize},
+  xlabel={Share of the gene's 2023 VUS (\%)}, xlabel style={font=\footnotesize},
+  legend style={font=\scriptsize, at={(0.5,1.03)}, anchor=south, draw=none, legend columns=2},
+  enlarge y limits=0.1, axis x line*=bottom, axis y line*=left]
+\addplot[fill=gered, draw=gered] coordinates {(0,INS) (1.0,ABCC8) (0.8,KCNJ11) (0,HNF1B) (3.4,HNF4A) (6.2,HNF1A) (22.9,GCK)};
+\addplot[fill=gegreen, draw=gegreen] coordinates {(0,INS) (0.3,ABCC8) (0,KCNJ11) (1.0,HNF1B) (5.1,HNF4A) (5.3,HNF1A) (3.5,GCK)};
+\addlegendentry{VUS \textrightarrow{} P/LP}\addlegendentry{VUS \textrightarrow{} B/LB}
+\end{axis}
+\end{tikzpicture}
+\caption{Fate of 2023-01-07 VUS by 2026-10-19, per gene.}
+\label{fig:vus}
+\end{figure}
+
+% ---------------------------------------------------------------------------
+\section{Discussion}
+
+\textbf{Why diabetes is a strong use case.} In many genetic conditions a reclassification
+changes risk counselling; in monogenic diabetes it can change daily treatment. An upgraded
+HNF1A or HNF4A variant may allow a patient to move from insulin injections to low-dose
+tablets, and an upgraded GCK variant may allow medication to be stopped~\cite{kang2021}.
+Because VUS are common in these genes and active expert-panel
+curation~\cite{desousa2025,clingen-vcep} makes reclassification likely, alert-once
+decision support leaves real benefit unrealised.
+
+\textbf{Reclassification is frequent in exactly the treatment genes.} Between 2023-01-07
+and 2026-10-19, 22.9\% of GCK VUS (39 of 170) and 6.2\% of HNF1A VUS (15 of 243) became
+P/LP. This is consistent with the GCK re-curation result of~\cite{desousa2025}, and these
+are the genes where a reclassification changes daily treatment.
+
+\textbf{Relation to existing systems.} GeneInsight showed that automated reclassification
+alerts are feasible~\cite{aronson2012}, and Genome Alert! showed that ClinVar release
+comparison surfaces clinically significant changes~\cite{yauy2022}. GE-EHR adds the link
+to the patient's current diabetes therapy, so the output is a treatment-relevant alert
+rather than a reinterpretation report.
+
+\textbf{Why the relevance filter matters in practice.} Real genomes share common benign
+variants whose ClinVar labels drift (for example Benign $\to$ Benign/Likely benign). A
+naive change-driven design would treat nearly every patient as affected. Filtering on
+whether any rule can see the change keeps the work proportional to clinically meaningful
+changes, with results unchanged. The same holds for relatives: in risk-level version~2,
+the 5\% frequency filter keeps common conflicting polymorphisms from marking every
+healthy relative as uncertain.
+
+\textbf{Time-aware expert precedence.} Applying today's expert classifications to an old
+release would silently hide the very reclassifications the system is meant to detect.
+Only 9\% of the expert classifications existed at the 2023 release.
+
+\textbf{Families and alert burden.} Monogenic diabetes is inherited, so one upgrade can
+benefit several relatives at once. D5 prompts cascade testing, and the relatives who are
+tested and do not have diabetes keep a genetic risk level that follows ClinVar just as
+treatment advice does. Most reclassifications that stay within the non-actionable band
+produce no notification, keeping alert burden low.
+
+\subsection{Limitations}
+\begin{itemize}
+\item Synthetic patients and relatives only; clinical accuracy and clinician response are
+  not evaluated.
+\item The scale cohort is derived from 87 Synthea profiles and 30 real backgrounds. Shared
+  backgrounds make some background changes reach about 1/30 of the cohort at once; a
+  cohort with more distinct genomes would make the change-driven advantage larger.
+\item ClinVar may contain conflicting submissions; GE-EHR prefers expert-panel
+  classifications and prompts review rather than changing therapy.
+\item ``Activating'' for D4 is inferred from ClinVar disease names (54 variants), not
+  curated functional evidence.
+\item Seven genes and six rules; rarer monogenic and syndromic forms are not covered, and
+  treatment in pregnancy needs specialist guidance beyond these rules. Synthea prescribes
+  no sulfonylureas and records no pregnancies: scenario S2's sulfonylurea is added for the
+  test, and the D1 pregnancy caveat is implemented but never triggered by this cohort.
+\item Treatment rules are simplified summaries of published guidance; the underlying
+  treatment evidence is limited and at moderate or serious risk of bias~\cite{naylor2024},
+  so rules must be reviewed by diabetes specialists before any clinical use.
+\item Risk levels are categorical, not penetrance figures. The 5\% frequency threshold and
+  the gene-level advice need review by a genetic counsellor before clinical use.
+\item Variant matching is exact on (chromosome, position, ref, alt). Cohort variants come
+  from ClinVar's own representation, so normalization was not needed here, but real
+  laboratory VCFs would need it.
+\item Timings are from one machine with SQLite; absolute values will differ on a server
+  database, while the ratios between strategies are the result.
+\end{itemize}
+
+\subsection{Future Work}
+\begin{itemize}
+\item Integration of a MODY probability calculator to prompt genetic testing in patients
+  with atypical type~1 or type~2 diabetes.
+\item Ingestion of laboratory amended reports through FHIR and full alignment with the HL7
+  Genomics Reporting profiles~\cite{hl7-genomics}.
+\item A Synthea-generated cohort with more distinct genomes, and curated
+  activating-variant evidence.
+\item Penetrance-based risk estimates for relatives, where per-gene evidence allows.
+\end{itemize}
+
+% ---------------------------------------------------------------------------
+\section{Conclusion}
+
+In monogenic diabetes, the gene determines the treatment, and the interpretation of that
+gene's variants changes over time. GE-EHR for monogenic diabetes makes sure these changes
+reach the clinician: it versions the knowledge base, rules and risk levels, records the
+evidence behind every alert, re-evaluates only the stored variants whose interpretation
+changed, and connects each change to the patient's current diabetes therapy or, for a
+relative without diabetes, to a genetic risk level. On real ClinVar releases it matched a
+full recomputation exactly while re-evaluating a fraction of the patients, whereas an
+alert-once design missed every re-alert. The design offers a reproducible way to make sure
+a patient who could move from insulin to tablets, or stop medication altogether, and the
+relatives who share the variant, are not missed because the science moved on after their
+test.
+
+% ---------------------------------------------------------------------------
+\begin{thebibliography}{99}
+
+\bibitem{kang2021}
+E.~Kang, L.~Y. Chung, Y.~J. Kim, K.~E. Oh, and Y.-J. Rhie, ``Monogenic diabetes mellitus
+and clinical implications of genetic diagnosis,'' \emph{Precision and Future Medicine},
+vol.~5, no.~3, pp.~106--116, 2021, doi:10.23838/pfm.2021.00100.
+
+\bibitem{stankute2026}
+I.~Stankute \emph{et~al.}, ``Novel variants of monogenic diabetes and impact of genetic
+diagnosis on treatment strategies,'' \emph{Frontiers in Medicine}, vol.~12, 1737184, 2026,
+doi:10.3389/fmed.2025.1737184.
+
+\bibitem{tobias2023}
+D.~K. Tobias \emph{et~al.}, ``Second international consensus report on gaps and
+opportunities for the clinical translation of precision diabetes medicine,''
+\emph{Nature Medicine}, vol.~29, no.~10, pp.~2438--2457, 2023,
+doi:10.1038/s41591-023-02502-5.
+
+\bibitem{desousa2025}
+S.~M.~C. De~Sousa, J.~M.~N. Phan, A.~Wells, K.~H.~C. Wu, and H.~S. Scott, ``Improving
+detection of monogenic diabetes through reanalysis of GCK variants of uncertain
+significance,'' \emph{Acta Diabetologica}, 2025, doi:10.1007/s00592-025-02449-8.
+
+\bibitem{clingen-vcep}
+ClinGen Monogenic Diabetes Variant Curation Expert Panel, ``Specifications to the
+ACMG/AMP variant interpretation guidelines for GCK (v1.3.0), HNF1A and HNF4A (v2.0.0).''
+[Online]. Available: \url{https://cspec.genome.network}
+
+\bibitem{gupta2025}
+P.~Gupta \emph{et~al.}, ``Imprecision medicine: systematic gaps in reporting variants of
+uncertain significance (VUS) and their reclassifications,'' \emph{Genetics in Medicine},
+vol.~27, no.~9, 101501, 2025, doi:10.1016/j.gim.2025.101501.
+
+% TODO [check] (F8): add the DOI of Naylor et al. 2024.
+\bibitem{naylor2024}
+R.~N. Naylor, K.~A. Patel, J.~L.~T. Kettunen \emph{et~al.}, ``Precision treatment of
+beta-cell monogenic diabetes: a systematic review,'' \emph{Communications Medicine},
+vol.~4, 145, 2024.
+
+\bibitem{richards2015}
+S.~Richards, N.~Aziz, S.~Bale \emph{et~al.}, ``Standards and guidelines for the
+interpretation of sequence variants: a joint consensus recommendation of the ACMG and
+AMP,'' \emph{Genetics in Medicine}, vol.~17, no.~5, pp.~405--424, 2015.
+
+\bibitem{landrum2025}
+M.~J. Landrum, S.~Chitipiralla, K.~Kaur \emph{et~al.}, ``ClinVar: updates to support
+classifications of both germline and somatic variants,'' \emph{Nucleic Acids Research},
+vol.~53, no.~D1, p.~D1313, 2025, doi:10.1093/nar/gkae1090.
+
+\bibitem{aronson2012}
+S.~J. Aronson, E.~H. Clark, M.~Varugheese, S.~Baxter, L.~J. Babb, and H.~L. Rehm,
+``Communicating new knowledge on previously reported genetic variants,''
+\emph{Genetics in Medicine}, vol.~14, no.~8, pp.~713--719, 2012, doi:10.1038/gim.2012.19.
+
+\bibitem{yauy2022}
+K.~Yauy \emph{et~al.}, ``Genome Alert!: a standardized procedure for genomic variant
+reinterpretation and automated gene--phenotype reassessment in clinical routine,''
+\emph{Genetics in Medicine}, vol.~24, no.~6, pp.~1316--1327, 2022.
+
+% TODO [check] (F9): add the author list.
+\bibitem{talos2026}
+``Automated reanalysis of genomic data for rare disease diagnostics at scale,''
+\emph{Nature Medicine}, 2026, doi:10.1038/s41591-026-04477-5.
+
+\bibitem{hl7-genomics}
+HL7 International, Clinical Genomics Work Group, ``Genomics Reporting Implementation
+Guide, version 2.0.0.'' [Online]. Available: \url{http://hl7.org/fhir/uv/genomics-reporting/}
+
+\bibitem{walonoski2018}
+J.~Walonoski, M.~Kramer, J.~Nichols \emph{et~al.}, ``Synthea: an approach, method, and
+software mechanism for generating synthetic patients and the synthetic electronic health
+care record,'' \emph{Journal of the American Medical Informatics Association}, vol.~25,
+no.~3, pp.~230--238, 2018.
+
+% TODO [check] (F12): verify the three new data-source references below.
+\bibitem{byrskabishop2022}
+M.~Byrska-Bishop \emph{et~al.}, ``High-coverage whole-genome sequencing of the expanded
+1000 Genomes Project cohort including 602 trios,'' \emph{Cell}, vol.~185, no.~18,
+pp.~3426--3440, 2022.
+
+\bibitem{clingen-erepo}
+ClinGen, ``ClinGen Evidence Repository.'' [Online]. Available:
+\url{https://erepo.clinicalgenome.org}
+
+\bibitem{ncbigene}
+G.~R. Brown \emph{et~al.}, ``Gene: a gene-centered information resource at NCBI,''
+\emph{Nucleic Acids Research}, vol.~43, no.~D1, pp.~D36--D42, 2015.
+
+% TODO [check]: verify the two risk-level sources below (used in Table VII).
+\bibitem{ispad2018}
+A.~T. Hattersley \emph{et~al.}, ``ISPAD Clinical Practice Consensus Guidelines 2018: The
+diagnosis and management of monogenic diabetes in children and adolescents,''
+\emph{Pediatric Diabetes}, vol.~19, suppl.~27, pp.~47--63, 2018.
+
+\bibitem{steele2014}
+A.~M. Steele \emph{et~al.}, ``Prevalence of vascular complications among patients with
+glucokinase mutations and prolonged, mild hyperglycemia,'' \emph{JAMA}, vol.~311, no.~3,
+pp.~279--286, 2014.
+
+\end{thebibliography}
+
+\end{document}

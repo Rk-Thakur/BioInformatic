@@ -242,3 +242,117 @@ Remove "implementation of the prototype and reporting of measured results" and
 "analysis of real ClinVar history" (both done). Keep the MODY probability calculator and
 the ingestion of laboratory amended reports. Add a Synthea-generated cohort with more
 distinct genomes, and curated activating-variant evidence.
+
+---
+
+## 6. Extension: genetic risk for relatives without diabetes (Stage 7)
+
+The paper does not cover this yet. It extends rule D5 (cascade testing), so present it as
+part of the method, not as a separate system. The family tree (pedigree view) is only a
+display feature and is **not** added to the paper. Numbers come from
+`ge_ehr_healthy_relatives/manifest.json` and `expected_risk.csv`; the risk levels are in
+`data/curated/risk_levels_v1.yaml` and `risk_levels_v2.yaml`.
+
+### 6.1 Abstract: add one sentence (before the last sentence)
+
+> For relatives without diabetes identified through cascade testing, GE-EHR assigns a
+> versioned genetic risk level (high, mild, uncertain or normal) instead of treatment
+> advice, and re-evaluates it with the same change-driven mechanism.
+
+### 6.2 §1 Contributions: add item 5, and extend item 2
+
+> 2. A change-driven re-evaluation algorithm that re-checks only stored variants whose
+>    classification changed, independent of the testing laboratory, **for patients and
+>    their relatives alike**.
+>
+> 5. A versioned genetic risk model for relatives without diabetes, linked to the
+>    cascade-testing rule D5: six gene- and class-based risk assignments, a population
+>    allele-frequency filter, and re-evaluation whenever ClinVar or the risk levels change.
+
+### 6.3 New §4.6 "Genetic risk for relatives without diabetes"
+
+> Rule D5 prompts cascade testing of first-degree relatives. A tested relative who does
+> not have diabetes receives a genetic risk level instead of treatment rules. Each stored
+> variant is classified against the current ClinVar release (expert panel first) and
+> matched to a risk assignment (Table VII). The person's level is the most serious
+> finding, in the order high, mild, uncertain, normal. High and mild findings create
+> alerts (severity high and low); uncertain findings create an information note. Levels
+> are categories, not penetrance estimates, and every result advises genetic counselling.
+> Gene-specific pregnancy notes are added for HNF4A and GCK.
+>
+> Risk levels are versioned like rules, and every risk alert records the risk-level version
+> that produced it. Version 1 treats conflicting ClinVar interpretations as normal, because
+> healthy genomes carry many common conflicting polymorphisms in these genes (one with a
+> 1000 Genomes frequency of 47%). Version 2 counts conflicting interpretations as uncertain,
+> as a VUS is, and instead ignores variants with a population allele frequency of 5% or
+> more (maximum of ESP, ExAC and 1000 Genomes as reported by ClinVar), following the
+> ACMG/AMP stand-alone benign criterion BA1 [8]. Because the allele frequency can change
+> between releases even when the class does not, re-evaluation compares each relative's
+> findings (class and frequency) directly, so only people whose findings change are
+> re-checked.
+
+**Table VII: Genetic risk assignments for people without diabetes (version 1).**
+
+| Code | Genes | Classification | Level | Advice (summary) | Source |
+|---|---|---|---|---|---|
+| G1 | HNF1A, HNF4A | P / LP | High | Regular glucose checks, genetic counselling; low-dose sulfonylurea often effective if diabetes develops | [1, 7]; ISPAD 2018 **[check]** |
+| G2 | HNF1B | P / LP | High | Glucose checks, kidney assessment, genetic counselling | [1]; ISPAD 2018 **[check]** |
+| G3 | KCNJ11, ABCC8, INS | P / LP | High | Refer to a diabetes genetics specialist | [1, 7]; ISPAD 2018 **[check]** |
+| G4 | GCK | P / LP | Mild, stable | Usually no treatment; record so it is not misdiagnosed later | [1]; Steele 2014 **[check]** |
+| G5 | All 7 | VUS (v2: also conflicting) | Uncertain | Not used to predict diabetes; re-checked when ClinVar changes | [5, 8] |
+| G6 | All 7 | LB / B, not classified (v1: also conflicting) | Normal | No increased genetic risk found | [8] |
+
+*Version 2 adds the frequency filter: variants with allele frequency ≥ 5% cannot make a
+person uncertain.*
+
+**New references needed [check]:**
+- Hattersley A. T., et al., "ISPAD Clinical Practice Consensus Guidelines 2018: The
+  diagnosis and management of monogenic diabetes in children and adolescents," *Pediatric
+  Diabetes*, vol. 19, suppl. 27, pp. 47–63, 2018.
+- Steele A. M., et al., "Prevalence of vascular complications among patients with
+  glucokinase mutations and prolonged, mild hyperglycemia," *JAMA*, vol. 311, no. 3,
+  pp. 279–286, 2014.
+
+### 6.4 §5.1 Data: add a paragraph
+
+> **Relatives.** Twenty-four synthetic relatives without diabetes in 13 families, 18 of
+> whom carry the family's ClinVar variant, built on the same real 1000 Genomes backgrounds.
+> The expected risk level of every relative is precomputed for each ClinVar release and
+> risk-level version (`expected_risk.csv`).
+
+### 6.5 Table V: add two scenarios
+
+| ID | Scenario | Expected |
+|---|---|---|
+| RS8 | Relative's HNF1A VUS upgraded to LP (2023-01-07 → 2026-10-19) | Uncertain → high; high-priority reclassified alert |
+| RS9 | Risk levels v1 replaced by v2 | Only relatives whose findings change are re-checked |
+
+### 6.6 §5.5 Results: add a paragraph and table
+
+> **Relatives.** Every relative's level matched the expected level for all three releases
+> and both risk-level versions. Between 2023-01-07 and 2026-10-19, the number of relatives
+> at high risk rose from 7 to 12. For example, the daughter of a patient with an HNF1A VUS
+> moved from uncertain to high when the variant became likely pathogenic, and the clinician
+> received a high-priority reclassified alert without opening her record (RS8). Replacing
+> risk levels v1 with v2 re-checked only the 8 of 24 relatives whose findings changed;
+> 2 of them changed level (normal → uncertain) (RS9).
+
+**Table VIII: Risk levels of the 24 relatives, per release and risk-level version.**
+
+| Release | Version | High | Mild | Uncertain | Normal |
+|---|---|---|---|---|---|
+| 2023-01-07 | v1 | 7 | 2 | 5 | 10 |
+| 2023-12-30 | v1 | 7 | 4 | 6 | 7 |
+| 2026-10-19 | v1 | 12 | 2 | 4 | 6 |
+| 2026-10-19 | v2 | 12 | 2 | 6 | 4 |
+
+### 6.7 §6.1 Limitations: add one bullet
+
+- Risk levels are categorical, not penetrance figures. The relatives are synthetic, and
+  the 5% frequency threshold and the gene-level advice need review by a genetic counsellor
+  before clinical use.
+
+### 6.8 §6.2 Future work: optional wording
+
+The MODY probability calculator item can stay. Optionally add: "penetrance-based risk
+estimates for relatives, where per-gene evidence allows."
